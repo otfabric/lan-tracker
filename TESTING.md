@@ -77,6 +77,29 @@ Every image the suites start is pinned by digest, as a manifest list so amd64 an
 
 `test/fixtures/*.pcapng` come from `test/fixtures/fixtures.go`: edit the Go definition, run `make fixtures`, then `make check`. `TestFixturesCurrent` keeps them in step.
 
+## Callback isolation matrix (C1 to C12)
+
+The callback regression rows C1 to C12 (otfabric/engineering `standards/concurrency.md`, policy 1.8, CONC-R01 and CONC-R02) cover application code: code that a component does not own and runs under its own locks or from its own goroutines. LAN Tracker has no such boundary. It is one binary whose packages are all under `internal/` and `cmd/`, so no other module supplies code to it; it loads no plugin, script or hook and runs no external tool (AGENTS.md rule 11). Collectors and probes, the correlator and the store writer are its own code and talk through its own bounded bus (`internal/observation/bus.go`, AGENTS.md rules 4 and 5). It imports no OT Fabric library, so no library review is inherited. What remains:
+
+- **Event stream consumers** (`watch`, the web UI and `GET /v1/events/stream`). `events.Engine.Emit` (`internal/events/events.go`) hands each committed event to every subscriber's channel without blocking; a full channel misses the event and `Missed` counts it. Each stream runs on its own request goroutine, with a write deadline (`streamWriteTimeout`, 10 s) and at most `MaxStreams` (16) at once on the loopback listeners (`internal/api/api.go`, `stream`). `TestSubscribe`, `TestStreamStalledReader`, `TestStreamLimit` and `TestStreamUnsubscribes` pin this.
+- **Library callbacks**: netlink's `ErrorCallback` is a no-op function of LAN Tracker's own (`internal/platform/netlink.go`); `store.Submit` runs closures of LAN Tracker's own on the writer.
+- **journald** is the daemon's own log sink (`internal/service/systemd.go`); `Emit` logs after it has released its lock.
+
+| Row | Reason it does not apply |
+|---|---|
+| C1 A callback blocks indefinitely | n/a: no code LAN Tracker does not own runs on its goroutines. A stream consumer that stops reading loses events (counted) and is dropped at its write deadline (`TestStreamStalledReader`) |
+| C2 A callback re-enters the API that called it | n/a: no callback; stream consumers call the API as ordinary clients, with no lock of the daemon held |
+| C3 A callback calls another API of the library | n/a: as C2, so no lock order to invert |
+| C4 A callback calls `Close` | n/a: no callback |
+| C5 Every execution reservation is occupied | n/a: no execution reservation for code LAN Tracker does not own. Its own limits (the probe budget, `MaxStreams`, the bus) are tested where they are defined |
+| C6 Timeouts repeat under sustained load | n/a: no callback runs under a timeout |
+| C7 A result arrives after its deadline, session end or `Close` | n/a: LAN Tracker applies no result of code it does not own |
+| C8 An observer or event consumer blocks or fails during a state change | n/a as a callback: events reach consumers after the correlator committed them, through non-blocking sends to bounded channels, so a consumer cannot change or delay the outcome (`TestSubscribe`, `TestStreamStalledReader`) |
+| C9 A store commits and then fails or stops responding | n/a: no application-supplied store; the SQLite writer is LAN Tracker's own (`test/crash`) |
+| C10 A callback panics or calls `runtime.Goexit` during a concurrent mutation | n/a: no code LAN Tracker does not own runs on its goroutines or under its locks |
+| C11 Shutdown while a callback is abandoned | n/a: no callback to abandon |
+| C12 No callback is configured | n/a: nothing can be configured from outside the module |
+
 ## When CI runs
 
 | Event | Workflow | What runs |
